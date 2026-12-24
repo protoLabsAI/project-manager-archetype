@@ -20,15 +20,17 @@ verify-and-bump pin lifecycle. If you're authoring a bundle, copy its shapes.
 | `workflows` | builtin | the review gate's **runner** + the bundled `code-review` recipe (parallel finders → synthesizer → verifier) |
 | `friction` | builtin | write-only harness-friction ledger — every tool exception leaves evidence instead of vanishing |
 | `project_board` | [projectBoard-plugin](https://github.com/protoLabsAI/projectBoard-plugin) | the board + spawn loop: features → worktree builds → PRs → review gate → done; live coder monitor |
-| `agent_browser` | [agent-browser-plugin](https://github.com/protoLabsAI/agent-browser-plugin) | a real browser to verify running changes |
+| `agent_browser` | builtin | a real browser to verify running changes |
 | `github` | [github-plugin](https://github.com/protoLabsAI/github-plugin) | issues/PR rail — write ON (the persona files the pain points it finds); the loop merges its own reviewed, CI-green PRs when `auto_merge` is on, otherwise a human does |
 
-**Core floor: protoAgent ≥ 0.185.0** — projectBoard v0.65.0's
-`min_protoagent_version`. Pins: project_board v0.65.0, agent_browser v0.6.4,
-github v0.9.1 (verified against core 0.200.0). The config defaults enforce the archetype's core invariant — **the lead reads,
-the pipeline writes**: file-mutation tools are disabled (`tools.disabled`),
-investigation tools stay, every change ships as a reviewed PR, and `edit_soul`
-history is on so persona evolution stays reversible.
+**Needs protoAgent 0.244.1 or later**, the project board's own minimum. The exact plugin
+versions are in [`protoagent.bundle.yaml`](protoagent.bundle.yaml).
+
+The project manager doesn't write code itself: its file-writing tools are turned off, and
+changes go through the board as reviewed PRs. That is a default, not a lock. It can still
+run shell commands, each of which asks for your approval unless you change that setting.
+The coding agents it starts **do** run commands on your computer, in a separate copy of the
+repo but not in a sandbox. Edits it makes to its own persona are kept in a history you can undo.
 
 ## Install
 
@@ -96,8 +98,8 @@ is benign.
 
 Members pin release **tags**. On core ≥ 0.146 a release-tag pin is a **floor**,
 not the answer: a fresh install (and a bundle update) takes each member's newest
-*compatible* tag (caret semantics — for 0.x the minor is the boundary, so v0.65.0
-takes v0.65.1 but not v0.66.0; protoAgent #3288), so a member the operator force-installed ahead of the archetype is
+*compatible* tag (caret semantics — for 0.x the minor is the boundary, so v0.97.0
+takes v0.97.1 but not v0.98.0; protoAgent #3288), so a member the operator force-installed ahead of the archetype is
 never downgraded and a compatible plugin release reaches new agents without waiting
 for a pin bump (protoAgent #2960). Adopting a new 0.x minor is a pin bump. `python -m server plugin update-bundle
 project-manager-archetype` on a member does the same — it moves the bundle to
