@@ -6,19 +6,36 @@
 #            protoAgent checkout and probes every declared console view. Runs on
 #            every PR (so a pin-bump must prove itself), on demand, and weekly
 #            (so a rotted pin set turns the schedule red instead of rotting silently).
-#   bump   — (schedule/dispatch only) checks each tag-pinned member for a newer
-#            release tag and opens a PR with the bump; that PR then runs `verify`.
+#   bump   — (every trigger except pull_request: the schedule, manual dispatch,
+#            and the `member-released` repository_dispatch member repos send on
+#            release, #2960) checks each tag-pinned member for a newer
+#            release tag and opens/updates ONE PR per bundle repo with the bump.
+#            GitHub never auto-starts `pull_request` runs for a PR opened with
+#            GITHUB_TOKEN, so this job starts `verify` on the branch itself with a
+#            workflow_dispatch, which GitHub does allow (README.md "Pin-bump PR
+#            lifecycle", #2645). If that fails it says so loudly: PR comment, label
+#            and a red job, rather than a candidate quietly rotting.
+
 name: verify-bundle
 
 on:
   pull_request:
   workflow_dispatch:
+  # Sent by a member repo's release.yml the moment it publishes a release (the
+  # member-side step lives in protoAgent's examples/bundles/member-release-notify.yml,
+  # #2960), so pins bump within minutes of a member release instead of at the
+  # next cron. The dispatch is a hint; the schedule below stays the backstop.
+  repository_dispatch:
+    types: [member-released]
   schedule:
     - cron: "17 6 * * 1" # weekly, Monday 06:17 UTC
 
 permissions:
   contents: write
   pull-requests: write
+  issues: write # labeling the pin-bump PR (`gh pr edit --add-label`) rides the issues API
+  statuses: write # show the bump branch's verify result on its PR
+  actions: write # start `verify` on the bump branch, and `gh run list` to see that it did
 
 jobs:
   verify:
@@ -43,27 +60,67 @@ jobs:
         working-directory: protoagent
         run: uv run --no-sync python "$GITHUB_WORKSPACE/scripts/verify_bundle.py" "$GITHUB_WORKSPACE"
 
+  # GitHub doesn't list a workflow_dispatch run among a PR's checks, so the result of the
+  # verify run `bump` starts is posted as a commit status, which it does list.
+  report:
+    needs: verify
+    if: always() && github.event_name == 'workflow_dispatch' && github.ref_name == 'bump-pins'
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          STATE: ${{ needs.verify.result == 'success' && 'success' || 'failure' }}
+        run: >
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA"
+          -f state="$STATE" -f context=verify -f description="Bundle verification: $STATE"
+          -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
   bump:
-    if: github.event_name != 'pull_request'
+    # Not on the bump branch: the verify run this job starts there must not bump again.
+    if: github.event_name != 'pull_request' && github.ref_name != 'bump-pins'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Check tag-pinned members for newer releases
         id: check
+        shell: bash # adds pipefail, so a crashed checker fails instead of reading as "no updates"
         run: |
-          python3 scripts/check_bundle_updates.py protoagent.bundle.yaml | tee /tmp/bumps.txt
+          python3 scripts/check_bundle_updates.py protoagent.bundle.yaml | tee "${BUMP_PINS_SCRATCH_DIR:-/tmp}/bumps.txt"
           echo "changed=$(git diff --quiet && echo false || echo true)" >> "$GITHUB_OUTPUT"
 
-      - name: Open the pin-bump PR
+      # ONE candidate per bundle repo (#2645): a stable branch name means a later
+      # scheduled run force-pushes and updates the existing open PR instead of
+      # opening a duplicate. One manifest per bundle repo, so "per repo" here is
+      # just "per repo" — see README.md "Pin-bump PR lifecycle" for the full
+      # contract. Treat `bump-pins` as bot-owned: it is rewritten wholesale every
+      # run, so hand edits to it don't survive the next bump. Logic lives in
+      # scripts/bump_pins_pr.sh (#2669) — a real, unit-tested script rather than
+      # inline YAML bash, so a change to this contract has automated coverage
+      # instead of relying on a manual dry-run against a live repo.
+      - name: Open or update the pin-bump PR
+        if: steps.check.outputs.changed == 'true'
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash "$GITHUB_WORKSPACE/scripts/bump_pins_pr.sh" open-or-update
+
+      # Start `verify` for the commit just pushed and wait for it to appear (#2645). If it
+      # can't be started, comment on the PR, label it, and fail this job so an unverified
+      # candidate turns the weekly schedule red instead of rotting quietly.
+      #
+      # `bump-pins` is a permanently-reused branch (one candidate per bundle repo,
+      # see the step above), so on a repeat run the branch name alone can
+      # match a STALE prior run (already-approved from last week, or a
+      # leftover from a since-closed PR) before GitHub has even registered a
+      # run for the commit just pushed — run creation is async. Filter on the
+      # exact commit SHA (`gh run list -c/--commit`) so the poll can only ever
+      # see the run for THIS push, not whatever last happened to be on top of
+      # the branch's run list.
+      - name: Start verify on the bump branch
         if: steps.check.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          branch="bump-pins-$(date +%Y%m%d)"
-          git config user.name "bundle-bot"
-          git config user.email "bundle-bot@users.noreply.github.com"
-          git checkout -b "$branch"
-          git commit -am "chore: bump plugin pins to latest release tags"
-          git push origin "$branch"
-          gh pr create --fill --body "$(printf 'Automated pin bump (ADR 0049).\n\n```\n%s\n```\n\nMerging requires the verify job green — the pin only moves through a passing verification.' "$(cat /tmp/bumps.txt)")"
+        run: >
+          bash "$GITHUB_WORKSPACE/scripts/bump_pins_pr.sh" flag-approval
+          "${{ steps.pr.outputs.number }}" "${{ steps.pr.outputs.branch }}" "${{ steps.pr.outputs.sha }}"
